@@ -1,0 +1,400 @@
+desc: STFT Triphasic Comb Filter v6.2 (1Hz Continuous Resolution)
+author: Spectral DSP Lab (Sub-Bin Interpolated 1Hz Precision)
+version: 6.2
+tags: stft filter triphasic standing-wave room-modes comb phase-aligned calibrated 1hz
+
+// ============================================================================
+// SLIDERS & PARAMETERS (1 Hz Fine-Tuning Steps)
+// ============================================================================
+slider1:start_freq=400<20,2000,1>Base Start Frequency (Hz)
+slider2:band_step=100<5,2000,1>Comb Step / Interval (Hz)
+slider3:band_width=2.0<0.5,250.0,0.1>Total Band Width (Hz)
+slider4:end_freq=8000<500,24000,1>Comb Upper Cutoff (Hz)
+
+slider5:gap_mode=0<0,1,1{Gaps Filled With Sound (Notch / Damper),Gaps Filled With Silence (Band-Pass / Resonator)}>Gap Architecture
+slider6:phase_mode=0<0,1,1{Brickwall Notch / Linear Pass,Smooth Cosine Well / Windowed Pass}>Phase & Window Kernel
+slider7:fft_size_idx=3<0,3,1{4096 (64ms PDC - Fast Live),8192 (128ms PDC - Medium),16384 (256ms PDC - High Res),32768 (512ms PDC - Surgical)}>FFT Engine Window (True PDC)
+slider8:bp_makeup=0<-12,24,0.5>Band-Pass Mode User Trim (dB)
+
+slider9:bw_mode=0<0,1,1{Fixed Scalar (Hz),Constant-Q (Proportional)}>Bandwidth Scaling Architecture
+slider10:wet_mix=1.0<0.0,1.0,0.01>Wet / Dry Balance (Phase Aligned)
+slider11:mic_gate=0<0,1,1{Disabled,Enabled}>Pre-STFT Mic Expander
+slider12:out_limiter=1<0,1,1{Disabled,Enabled}>Output Ceiling Limiter (-0.3dB)
+
+slider13:hf_damp_freq=8000<2000,20000,1>HF Damping Corner (Hz)
+slider14:tilt_mode=1<0,1,1{Disabled (Flat),-3 dB/Oct (Pink Power Balanced)}>Resonator Spectral Tilt
+
+@init
+freembuf(500000);
+
+buf_in_L   = 0;       // 0 ... 32767
+buf_out_L  = 32768;   // 32768 ... 65535
+buf_fft    = 65536;   // 65536 ... 98303
+buf_in_R   = 98304;   // 98304 ... 131071
+buf_out_R  = 131072;  // 131072 ... 163839
+buf_win    = 163840;  // 163840 ... 196607
+buf_rot_re = 196608;  // 196608 ... 212999
+buf_rot_im = 213000;  // 213000 ... 229391
+buf_dry_L  = 230000;  // 230000 ... 262767
+buf_dry_R  = 265000;  // 265000 ... 297767
+
+memset(buf_dry_L, 0, 32768);
+memset(buf_dry_R, 0, 32768);
+
+gate_env           = 0.0001;
+lim_env            = 0.0001;
+pos                = 0;
+dry_ptr            = 0;
+matrix_dirty       = 1;
+auto_makeup        = 1.0;
+smooth_auto_makeup = 1.0;
+target_makeup      = 1.0;
+last_fft_size_idx  = -1;
+last_pdc           = -1;
+
+// Parameter smoothing state trackers
+smooth_start_freq = slider1;
+smooth_band_step  = slider2;
+smooth_band_width = slider3;
+smooth_end_freq   = slider4;
+smooth_hf_damp    = slider13;
+smooth_wet_mix    = slider10;
+
+function init_fft_engine() local(i, hop_time) (
+  fft_size_idx == 0 ? N = 4096 :
+  fft_size_idx == 1 ? N = 8192 :
+  fft_size_idx == 2 ? N = 16384 :
+  N = 32768;
+
+  hop = N / 4;
+  pdc_delay = N - hop;
+  pdc_bot_ch = 0;
+  pdc_top_ch = 2;
+
+  // Exact WOLA unity gain factor:
+  // (2.0 / 3.0) for Hann^2 at 75% overlap * (0.5 / N) for real FFT = (1.0 / 3.0) / N
+  raw_scale = (1.0 / 3.0) / N;
+
+  // Normalized parameter slew coefficient (35ms natural time constant)
+  hop_time = hop / max(44100, srate);
+  hop_slew = 1.0 - exp(-hop_time / 0.035);
+  hop_slew = max(0.05, min(1.0, hop_slew));
+
+  i = 0;
+  loop(N,
+    buf_win[i] = 0.5 * (1.0 - cos((2.0 * $pi * i) / N));
+    i += 1;
+  );
+
+  memset(buf_in_L, 0, 32768);
+  memset(buf_out_L, 0, 32768);
+  memset(buf_in_R, 0, 32768);
+  memset(buf_out_R, 0, 32768);
+
+  (last_pdc != pdc_delay) ? (
+    memset(buf_dry_L, 0, pdc_delay);
+    memset(buf_dry_R, 0, pdc_delay);
+    last_pdc = pdc_delay;
+  );
+
+  pos = 0;
+  dry_ptr = 0;
+  last_fft_size_idx = fft_size_idx;
+  matrix_dirty = 1;
+);
+
+function recompute_rotation_matrix() local(
+  k, half_N, bin_hz, inv_bin_hz, gap_weight, min_bw, min_step,
+  f_k, b_low, b_high, m, f_center,
+  local_w, half_w, in_band_len, in_ratio,
+  f_dist, norm_dist, taper, depth_taper, raw_atten,
+  net_re, peak_mag, energy_sum, rms_filter, makeup_rms, makeup_peak,
+  damp_ratio, hf_damp, tilt_weight,
+  c_start, c_step, c_width, c_end, c_damp
+) (
+  c_start = smooth_start_freq;
+  c_end   = max(c_start + 10.0, smooth_end_freq);
+  c_damp  = smooth_hf_damp;
+
+  half_N = N / 2;
+  bin_hz = srate / N;
+  inv_bin_hz = 1.0 / bin_hz;
+  gap_weight = (gap_mode == 0) ? 1.0 : 0.0;
+
+  // ==========================================================================
+  // DYNAMIC ENGINE-AWARE COMB STEP FLOOR
+  // ==========================================================================
+  min_step = max(5.0, bin_hz * 3.5);
+  (N == 4096  && min_step < 50.0) ? min_step = 50.0 :
+  (N == 8192  && min_step < 24.0) ? min_step = 24.0 :
+  (N == 16384 && min_step < 12.0) ? min_step = 12.0;
+
+  // Hard global clamp: Never lower band_step below 5.0 Hz
+  min_step = max(5.0, min_step);
+  c_step   = max(min_step, smooth_band_step);
+
+  // Anti-Chirping Q-Floor: minimum 2 bins wide to prevent circular time-domain wrap-around
+  min_bw  = bin_hz * 2.0;
+  c_width = max(min_bw, smooth_band_width);
+  c_width = min(c_width, c_step * 0.95);
+
+  peak_mag = 0.0;
+  energy_sum = 0.0;
+
+  k = 0;
+  loop(half_N + 1,
+    f_k = k * bin_hz;
+    b_low  = f_k - bin_hz * 0.5;
+    b_high = f_k + bin_hz * 0.5;
+
+    // 4th-order Butterworth HF Damping Curve
+    c_damp < 19500 ? (
+      damp_ratio = f_k / c_damp;
+      hf_damp = 1.0 / (1.0 + damp_ratio * damp_ratio * damp_ratio * damp_ratio);
+    ) : (
+      hf_damp = 1.0;
+    );
+
+    (b_high >= (c_start - c_width) && b_low <= (c_end + c_width)) ? (
+      m = floor((f_k - c_start) / c_step + 0.5);
+      f_center = c_start + m * c_step;
+
+      (f_center >= c_start && f_center <= c_end) ? (
+        // Constant-Q vs Fixed Bandwidth Selection
+        bw_mode == 1 ? (
+          local_w = c_width * (f_center / c_start);
+          local_w = max(min_bw, min(local_w, c_step * 0.90));
+        ) : (
+          local_w = c_width;
+        );
+        half_w = local_w * 0.5;
+
+        // Sub-bin continuous geometric overlap calculation (guarantees smooth 1 Hz sweeps)
+        in_band_len = max(0.0, min(b_high, f_center + half_w) - max(b_low, f_center - half_w));
+        in_ratio = in_band_len * inv_bin_hz;
+
+        gap_mode == 1 ? (
+          // ==================================================================
+          // MODE 1: HARMONIC RESONATOR (GAPS = SILENCE)
+          // ==================================================================
+          phase_mode == 0 ? (
+            net_re = in_ratio;
+          ) : (
+            f_dist = abs(f_k - f_center);
+            norm_dist = min(1.0, f_dist / half_w);
+            taper = 0.5 * (1.0 + cos($pi * norm_dist));
+            net_re = taper * in_ratio;
+          );
+
+          // Apply -3 dB/Octave Pink Tilt Power Weighting
+          tilt_mode == 1 ? (
+            tilt_weight = min(1.0, sqrt(c_start / max(c_start, f_center)));
+            net_re *= tilt_weight;
+          );
+
+          // Apply High-Frequency Damping
+          net_re *= hf_damp;
+
+        ) : (
+          // ==================================================================
+          // MODE 0: MODAL NOTCH / DAMPER (GAPS = SOUND)
+          // ==================================================================
+          phase_mode == 0 ? (
+            raw_atten = in_ratio;
+          ) : (
+            f_dist = abs(f_k - f_center);
+            norm_dist = min(1.0, f_dist / half_w);
+            depth_taper = 0.5 * (1.0 - cos($pi * norm_dist));
+            raw_atten = in_ratio * (1.0 - depth_taper);
+          );
+
+          // Fade notch depth back to unity pass-through above damping frequency
+          net_re = 1.0 - (raw_atten * hf_damp);
+        );
+
+        buf_rot_re[k] = net_re;
+        buf_rot_im[k] = 0.0;
+      ) : (
+        buf_rot_re[k] = gap_weight;
+        buf_rot_im[k] = 0.0;
+      );
+    ) : (
+      buf_rot_re[k] = gap_weight;
+      buf_rot_im[k] = 0.0;
+    );
+
+    // Track energy and peak metrics
+    energy_sum += buf_rot_re[k] * buf_rot_re[k];
+    abs(buf_rot_re[k]) > peak_mag ? peak_mag = abs(buf_rot_re[k]);
+    k += 1;
+  );
+
+  // ==========================================================================
+  // DUAL L2 (RMS POWER) & L∞ (PEAK) AUTO-MAKEUP ENGINE
+  // ==========================================================================
+  gap_mode == 1 ? (
+    rms_filter = sqrt(energy_sum / (half_N + 1));
+    makeup_rms  = 1.0 / max(0.03, rms_filter * 1.414);
+    makeup_peak = 1.0 / max(0.05, peak_mag);
+    target_makeup = min(16.0, min(makeup_rms, makeup_peak));
+  ) : (
+    target_makeup = 1.0;
+  );
+
+  matrix_dirty = 0;
+);
+
+// Cold-start initialization
+init_fft_engine();
+recompute_rotation_matrix();
+
+@slider
+band_step  = max(5.0, band_step);
+band_width = max(0.5, min(band_width, band_step * 0.95));
+end_freq   = max(start_freq + 10.0, end_freq);
+
+(fft_size_idx != last_fft_size_idx) ? (
+  init_fft_engine();
+);
+
+matrix_dirty = 1;
+
+@block
+// High-precision block-rate diff check (catches 1 Hz parameter nudges)
+(abs(smooth_start_freq - start_freq) > 0.005 ||
+ abs(smooth_band_step  - band_step)  > 0.005 ||
+ abs(smooth_band_width - band_width) > 0.005 ||
+ abs(smooth_end_freq   - end_freq)   > 0.005 ||
+ abs(smooth_hf_damp    - hf_damp_freq) > 0.005) ? (
+  matrix_dirty = 1;
+);
+
+@sample
+in_raw_l = spl0;
+in_raw_r = spl1;
+
+// STAGE 1: PRISTINE DRY DELAY LINE (Tapped BEFORE any gate conditioning)
+delayed_dry_l = buf_dry_L[dry_ptr];
+delayed_dry_r = buf_dry_R[dry_ptr];
+buf_dry_L[dry_ptr] = in_raw_l;
+buf_dry_R[dry_ptr] = in_raw_r;
+dry_ptr += 1;
+dry_ptr >= pdc_delay ? dry_ptr = 0;
+
+// STAGE 2: PRE-STFT MIC EXPANDER (Feeds STFT analysis engine only)
+in_l = in_raw_l;
+in_r = in_raw_r;
+mic_gate ? (
+  peak_in = max(abs(in_l), abs(in_r));
+  gate_env += (peak_in > gate_env ? 0.05 : 0.0002) * (peak_in - gate_env);
+  g_thresh = 0.00316; // -50 dBFS
+  gate_gain = gate_env < g_thresh ? sqr(gate_env / g_thresh) : 1.0;
+  in_l *= gate_gain;
+  in_r *= gate_gain;
+);
+
+// STAGE 3: STFT BUFFERING
+buf_in_L[N - hop + pos] = in_l;
+buf_in_R[N - hop + pos] = in_r;
+
+raw_out_l = buf_out_L[pos];
+raw_out_r = buf_out_R[pos];
+
+pos += 1;
+
+pos >= hop ? (
+  pos = 0;
+  half_N = N / 2;
+
+  // Normalized parameter slewing
+  smooth_start_freq += hop_slew * (start_freq - smooth_start_freq);
+  smooth_band_step  += hop_slew * (band_step  - smooth_band_step);
+  smooth_band_width += hop_slew * (band_width - smooth_band_width);
+  smooth_end_freq   += hop_slew * (end_freq   - smooth_end_freq);
+  smooth_hf_damp    += hop_slew * (hf_damp_freq - smooth_hf_damp);
+
+  // Keep matrix dirty until all 1 Hz slews have fully settled
+  (abs(smooth_start_freq - start_freq) > 0.005 ||
+   abs(smooth_band_step  - band_step)  > 0.005 ||
+   abs(smooth_band_width - band_width) > 0.005 ||
+   abs(smooth_end_freq   - end_freq)   > 0.005 ||
+   abs(smooth_hf_damp    - hf_damp_freq) > 0.005) ? (
+    matrix_dirty = 1;
+  );
+
+  matrix_dirty ? recompute_rotation_matrix();
+
+  smooth_auto_makeup += 0.2 * (target_makeup - smooth_auto_makeup);
+  user_trim = gap_mode == 1 ? (10 ^ (bp_makeup / 20.0)) : 1.0;
+  total_scale = raw_scale * smooth_auto_makeup * user_trim;
+
+  ch = 0;
+  loop(2,
+    in_ptr  = ch == 0 ? buf_in_L  : buf_in_R;
+    out_ptr = ch == 0 ? buf_out_L : buf_out_R;
+    fft_ptr = buf_fft;
+
+    memcpy(out_ptr, out_ptr + hop, N - hop);
+    memset(out_ptr + N - hop, 0, hop);
+
+    i = 0;
+    loop(N,
+      fft_ptr[i] = in_ptr[i] * buf_win[i];
+      i += 1;
+    );
+
+    fft_real(fft_ptr, N);
+    fft_permute(fft_ptr, half_N);
+
+    k = 0;
+    loop(half_N + 1,
+      r_scale = buf_rot_re[k];
+
+      k == 0 ? (
+        fft_ptr[0] *= r_scale;
+      ) : k == half_N ? (
+        fft_ptr[1] *= r_scale;
+      ) : (
+        idx = 2 * k;
+        fft_ptr[idx]     *= r_scale;
+        fft_ptr[idx + 1] *= r_scale;
+      );
+      k += 1;
+    );
+
+    fft_ipermute(fft_ptr, half_N);
+    ifft_real(fft_ptr, N);
+
+    i = 0;
+    loop(N,
+      out_ptr[i] += fft_ptr[i] * buf_win[i] * total_scale;
+      i += 1;
+    );
+
+    memcpy(in_ptr, in_ptr + hop, N - hop);
+    ch += 1;
+  );
+);
+
+// STAGE 4: PHASE-ALIGNED WET / DRY BLEND
+smooth_wet_mix += 0.002 * (wet_mix - smooth_wet_mix);
+out_l = raw_out_l * smooth_wet_mix + delayed_dry_l * (1.0 - smooth_wet_mix);
+out_r = raw_out_r * smooth_wet_mix + delayed_dry_r * (1.0 - smooth_wet_mix);
+
+// STAGE 5: HARDENED CEILING LIMITER (-0.3 dBFS Brickwall Clamp)
+out_limiter ? (
+  peak = max(abs(out_l), abs(out_r));
+  target_ceil = 0.966; // -0.3 dBFS
+
+  // Instant attack prevents transient escape; smooth release prevents waveshaping
+  peak > lim_env ? lim_env = peak : lim_env += 0.0005 * (peak - lim_env);
+
+  lim_env > target_ceil ? (
+    g_lim = target_ceil / lim_env;
+    out_l *= g_lim;
+    out_r *= g_lim;
+  );
+);
+
+spl0 = out_l;
+spl1 = out_r;
